@@ -1,0 +1,21 @@
+name: test
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup component add clippy rustfmt
+      - run: cargo fmt --check
+      - run: cargo clippy --release --locked -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - run: test/guards.sh
+      # A throwaway HOME for the ~/.local/bin link; rustup and cargo stay where they are.
+      - run: RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup} CARGO_HOME=${CARGO_HOME:-$HOME/.cargo} HACC_BUILD_FROM_SOURCE=1 HOME=$(mktemp -d) sh scripts/install.sh && bin/hacc help

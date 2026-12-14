@@ -1,0 +1,42 @@
+id = "agent.hacc"
+name = "hacc"
+version = "1.0.0"
+min_herdr_version = "0.9.5"
+description = "Several Claude Code and Codex accounts side by side, with usage limits on screen"
+platforms = ["macos", "linux"]
+
+[[build]]
+command = ["sh", "scripts/install.sh"]
+
+# Label the agent panes already open.
+[[startup]]
+command = ["bin/hacc", "_sweep"]
+
+# Label each agent pane with its account and usage, and re-read usage when a turn ends.
+[[events]]
+on = "pane.agent_detected"
+command = ["bin/hacc", "_hook"]
+
+[[events]]
+on = "pane.agent_status_changed"
+command = ["bin/hacc", "_hook"]
+
+[[actions]]
+id = "open"
+title = "hacc: accounts and usage"
+contexts = ["global", "pane"]
+command = ["bin/hacc", "_open"]
+
+[[actions]]
+id = "refresh"
+title = "hacc: refresh usage"
+contexts = ["global", "pane"]
+command = ["bin/hacc", "usage", "--refresh"]
+
+[[panes]]
+id = "accounts"
+title = "Accounts"
+placement = "popup"
+width = 104
+height = "80%"
+command = ["bin/hacc", "ui"]

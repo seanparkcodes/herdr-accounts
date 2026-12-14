@@ -1,0 +1,17 @@
+[package]
+name = "hacc"
+version = "1.0.0"
+edition = "2024"
+license = "MIT"
+description = "herdr-accounts: several Claude Code and Codex accounts side by side in herdr, with usage limits on screen"
+repository = "https://github.com/seanparkcodes/herdr-accounts"
+publish = false
+
+[dependencies]
+libc = "0.2"
+serde_json = "1"
+
+[profile.release]
+lto = true
+strip = true
+codegen-units = 1
