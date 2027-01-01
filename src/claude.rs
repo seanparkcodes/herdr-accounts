@@ -82,45 +82,116 @@ pub struct OAuth {
     pub access_token: String,
     pub expires_at: Option<f64>,
     pub plan: Option<String>,
+    /// The account the login belongs to (recent Claude Code versions record it).
+    pub account_uuid: Option<String>,
 }
 
-/// Reads an account's current access token (None for the CLI's own login). Never renews it.
-pub fn read_oauth(account: Option<&Account>) -> Option<OAuth> {
-    let (service, file) = stores(account);
-    let mut blob: Option<Value> = None;
-    if cfg!(target_os = "macos") {
-        let (ok, out) = run(
-            Command::new("/usr/bin/security").args([
-                "find-generic-password",
-                "-s",
-                &service,
-                "-a",
-                &keychain_account(),
-                "-w",
-            ]),
-            None,
-        );
-        if ok {
-            let mut data = out;
-            while data.last().is_some_and(|c| c.is_ascii_whitespace()) {
-                data.pop();
-            }
-            // security(1) prints hex when the data is not printable.
-            if !data.starts_with(b"{")
-                && let Some(bytes) = hex_decode(&data)
-            {
-                data = bytes;
-            }
-            blob = serde_json::from_slice(&data).ok();
-        }
-    }
-    let blob = blob.or_else(|| read_json(&file))?;
+/// macOS `security`. HACC_SECURITY_BIN: a stand-in, for the tests.
+pub fn security() -> Command {
+    Command::new(var("HACC_SECURITY_BIN").unwrap_or_else(|| "/usr/bin/security".into()))
+}
+
+fn oauth_of(blob: &Value) -> Option<OAuth> {
     let o = &blob["claudeAiOauth"];
     Some(OAuth {
         access_token: o["accessToken"].as_str()?.to_string(),
         expires_at: o["expiresAt"].as_f64().map(|ms| ms / 1000.0),
         plan: o["subscriptionType"].as_str().map(String::from),
+        account_uuid: o["accountUuid"].as_str().map(String::from),
     })
+}
+
+fn keychain_oauth(service: &str) -> Option<OAuth> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let (ok, out) = run(
+        security().args(["find-generic-password", "-s", service, "-a", &keychain_account(), "-w"]),
+        None,
+    );
+    if !ok {
+        return None;
+    }
+    let mut data = out;
+    while data.last().is_some_and(|c| c.is_ascii_whitespace()) {
+        data.pop();
+    }
+    // security(1) prints hex when the data is not printable.
+    if !data.starts_with(b"{")
+        && let Some(bytes) = hex_decode(&data)
+    {
+        data = bytes;
+    }
+    oauth_of(&serde_json::from_slice(&data).ok()?)
+}
+
+/// The copy Claude Code itself reads: the Keychain item whenever it can read one, even when the
+/// file copy expires later, else the file. Claude writes the Keychain when it can and the file
+/// when it cannot, so an account signed in from both kinds of session has both (see `copies`).
+fn as_claude_reads(keychain: Option<OAuth>, file: Option<OAuth>) -> Option<OAuth> {
+    keychain.or(file)
+}
+
+/// Reads an account's current access token (None for the CLI's own login). Never renews it.
+pub fn read_oauth(account: Option<&Account>) -> Option<OAuth> {
+    let (service, file) = stores(account);
+    as_claude_reads(keychain_oauth(&service), read_json(&file).as_ref().and_then(oauth_of))
+}
+
+/// When a Keychain item last changed, from the attributes `security` prints without the secret.
+fn keychain_modified(attrs: &str) -> Option<f64> {
+    let line = attrs.lines().find(|l| l.contains("\"mdat\""))?;
+    let stamp = line.rsplit_once("=0x")?.1.split('"').nth(1)?;
+    let digits = stamp.get(..14)?;
+    let field = |r: std::ops::Range<usize>| digits.get(r)?.parse::<i32>().ok();
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    tm.tm_year = field(0..4)? - 1900;
+    tm.tm_mon = field(4..6)? - 1;
+    tm.tm_mday = field(6..8)?;
+    tm.tm_hour = field(8..10)?;
+    tm.tm_min = field(10..12)?;
+    tm.tm_sec = field(12..14)?;
+    Some(unsafe { libc::timegm(&mut tm) } as f64)
+}
+
+/// Where an account's login is kept, without reading it: when its Keychain item and its file
+/// last changed. A locked Keychain still shows its items' dates.
+pub struct Copies {
+    pub keychain: Option<f64>,
+    pub file: Option<f64>,
+}
+
+pub fn copies(account: Option<&Account>) -> Copies {
+    let (service, file) = stores(account);
+    let keychain = cfg!(target_os = "macos")
+        .then(|| {
+            run(
+                security().args(["find-generic-password", "-s", &service, "-a", &keychain_account()]),
+                None,
+            )
+        })
+        .filter(|(ok, _)| *ok)
+        .and_then(|(_, out)| keychain_modified(&String::from_utf8_lossy(&out)));
+    let file = fs::metadata(&file)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs_f64());
+    Copies { keychain, file }
+}
+
+/// Removes one copy of an account's login. Err says why it could not.
+pub fn drop_copy(account: Option<&Account>, keychain: bool) -> Result<(), String> {
+    let (service, file) = stores(account);
+    if !keychain {
+        return fs::remove_file(&file).map_err(|e| format!("{}: {e}", file.display()));
+    }
+    let (ok, _) = run(
+        security().args(["delete-generic-password", "-s", &service, "-a", &keychain_account()]),
+        None,
+    );
+    ok.then_some(())
+        .ok_or_else(|| "the Keychain refused; run this in a terminal on the Mac itself".into())
 }
 
 fn hex_decode(s: &[u8]) -> Option<Vec<u8>> {
@@ -132,13 +203,90 @@ fn hex_decode(s: &[u8]) -> Option<Vec<u8>> {
         .collect()
 }
 
-/// Who the CLI's own login is, from the shared config (no secrets read).
+/// Who a Claude login belongs to, as the shared `oauthAccount` describes an account.
+#[derive(Clone, Debug, PartialEq)]
+struct Ident {
+    uuid: Option<String>,
+    email: String,
+    org: Option<String>,
+}
+
+impl Ident {
+    fn from_value(v: &Value) -> Option<Ident> {
+        Some(Ident {
+            uuid: v["accountUuid"].as_str().map(String::from),
+            email: v["emailAddress"].as_str()?.to_string(),
+            org: v["organizationName"].as_str().map(String::from),
+        })
+    }
+
+    fn to_value(&self) -> Value {
+        serde_json::json!({"accountUuid": self.uuid, "emailAddress": self.email, "organizationName": self.org})
+    }
+}
+
+/// What the CLI's own login says about its account.
+enum LoginUuid {
+    Known(String),
+    /// Readable, but written by a Claude Code that did not record the account.
+    Unrecorded,
+    /// Not readable here (none, or in a locked Keychain).
+    Unreadable,
+}
+
+/// Who the CLI's own login is. `shared` is the shared `oauthAccount`, which names whichever account
+/// a Claude process last ran on, an account's own store included. So it counts only when it is the
+/// login's account; otherwise the identity last seen for that account (`remembered`) does, or none.
+/// A login that cannot be read is not named after an account with a store of its own
+/// (`store_uuids`): that name came from one of its processes.
+fn pick_identity(
+    shared: Option<Ident>,
+    login: &LoginUuid,
+    remembered: Option<Ident>,
+    store_uuids: &[String],
+) -> Option<Ident> {
+    match login {
+        LoginUuid::Known(uuid) => {
+            let ours = |i: &Ident| i.uuid.as_deref() == Some(uuid.as_str());
+            shared.filter(ours).or(remembered.filter(ours))
+        }
+        LoginUuid::Unrecorded => shared,
+        LoginUuid::Unreadable => {
+            let elsewhere = |i: &Ident| i.uuid.as_ref().is_some_and(|u| store_uuids.contains(u));
+            shared
+                .filter(|s| !elsewhere(s))
+                .or(remembered.filter(|r| !elsewhere(r)))
+        }
+    }
+}
+
+/// The CLI login's identity as last confirmed by its own account id (no secrets).
+fn remembered_path() -> PathBuf {
+    store::root().join("cli-login-claude.json")
+}
+
+/// Who the CLI's own login is (no secrets read but the login's account id).
 pub fn login_identity() -> Option<(String, Option<String>)> {
-    let a = read_json(&identity_file())?["oauthAccount"].clone();
-    Some((
-        a["emailAddress"].as_str()?.to_string(),
-        a["organizationName"].as_str().map(String::from),
-    ))
+    let shared = read_json(&identity_file()).and_then(|c| Ident::from_value(&c["oauthAccount"]));
+    let login = match read_oauth(None) {
+        None => LoginUuid::Unreadable,
+        Some(o) => o.account_uuid.map_or(LoginUuid::Unrecorded, LoginUuid::Known),
+    };
+    let remembered = read_json(&remembered_path()).and_then(|v| Ident::from_value(&v));
+    let store_uuids: Vec<String> = match login {
+        LoginUuid::Unreadable => store::accounts()
+            .iter()
+            .filter(|a| a.kind == Kind::Claude && !a.login)
+            .filter_map(|a| read_oauth(Some(a))?.account_uuid)
+            .collect(),
+        _ => Vec::new(),
+    };
+    let who = pick_identity(shared, &login, remembered.clone(), &store_uuids)?;
+    if matches!(login, LoginUuid::Known(_)) && remembered.as_ref() != Some(&who) {
+        store::ensure_root();
+        crate::util::write_private(&remembered_path(), who.to_value().to_string().as_bytes());
+    }
+    Some((who.email, who.org))
 }
 
 /// Puts `oauthAccount` back to `before`, under Claude's own lock on that file. Returns what the
@@ -300,13 +448,7 @@ pub fn remove(a: &Account) {
     if !a.login && cfg!(target_os = "macos") {
         let (service, _) = stores(Some(a));
         let _ = run(
-            Command::new("/usr/bin/security").args([
-                "delete-generic-password",
-                "-s",
-                &service,
-                "-a",
-                &keychain_account(),
-            ]),
+            security().args(["delete-generic-password", "-s", &service, "-a", &keychain_account()]),
             None,
         );
     }
@@ -343,5 +485,85 @@ pub fn session_of(pid: u64) -> Session {
         Session::Saved(id.to_string())
     } else {
         Session::Empty
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn oauth(token: &str, expires_at: Option<f64>) -> OAuth {
+        OAuth {
+            access_token: token.into(),
+            expires_at,
+            plan: None,
+            account_uuid: None,
+        }
+    }
+
+    #[test]
+    fn reads_the_copy_claude_reads_the_keychain_one_while_it_can() {
+        // Claude Code 2.1 reads the Keychain copy whenever the Keychain is open, even when the
+        // file copy expires later, and the file only without a readable Keychain item.
+        let pick = |a, b| as_claude_reads(a, b).map(|o| o.access_token);
+        assert_eq!(
+            pick(Some(oauth("kc", Some(5.0))), Some(oauth("file", Some(9.0)))).as_deref(),
+            Some("kc")
+        );
+        assert_eq!(pick(None, Some(oauth("file", None))).as_deref(), Some("file"));
+        assert!(pick(None, None).is_none());
+    }
+
+    fn who(uuid: &str, email: &str) -> Ident {
+        Ident {
+            uuid: Some(uuid.into()),
+            email: email.into(),
+            org: None,
+        }
+    }
+
+    #[test]
+    fn the_shared_identity_counts_only_when_it_is_the_logins() {
+        let shared = Some(who("u-main", "main@x"));
+        let got = pick_identity(shared, &LoginUuid::Known("u-main".into()), None, &[]);
+        assert_eq!(got.map(|i| i.email).as_deref(), Some("main@x"));
+    }
+
+    #[test]
+    fn another_accounts_identity_gives_way_to_the_remembered_one() {
+        let shared = Some(who("u-work", "work@x"));
+        let known = LoginUuid::Known("u-main".into());
+        let got = pick_identity(shared.clone(), &known, Some(who("u-main", "main@x")), &[]);
+        assert_eq!(got.map(|i| i.email).as_deref(), Some("main@x"));
+        assert!(pick_identity(shared, &known, None, &[]).is_none());
+    }
+
+    #[test]
+    fn an_unreadable_login_is_not_named_after_an_account_with_its_own_store() {
+        let shared = Some(who("u-work", "work@x"));
+        let stores = ["u-work".to_string()];
+        assert!(pick_identity(shared.clone(), &LoginUuid::Unreadable, None, &stores).is_none());
+        let got = pick_identity(
+            shared.clone(),
+            &LoginUuid::Unreadable,
+            Some(who("u-main", "main@x")),
+            &stores,
+        );
+        assert_eq!(got.map(|i| i.email).as_deref(), Some("main@x"));
+        let got = pick_identity(shared, &LoginUuid::Unreadable, None, &[]);
+        assert_eq!(got.map(|i| i.email).as_deref(), Some("work@x"));
+    }
+
+    #[test]
+    fn a_login_without_an_account_id_trusts_the_shared_identity() {
+        let got = pick_identity(Some(who("u-work", "work@x")), &LoginUuid::Unrecorded, None, &[]);
+        assert_eq!(got.map(|i| i.email).as_deref(), Some("work@x"));
+    }
+
+    #[test]
+    fn reads_when_a_keychain_item_last_changed() {
+        let attrs = "keychain: \"/x/login.keychain-db\"\n    \"mdat\"<timedate>=0x32  \"20261217102806Z\\000\"\n";
+        assert_eq!(keychain_modified(attrs), Some(1797503286.0));
+        assert_eq!(keychain_modified("no such line"), None);
     }
 }

@@ -2,6 +2,7 @@
 
 use std::io::{Read, Write};
 
+use crate::health;
 use crate::herdr;
 use crate::remote::{self, Machine};
 use crate::store::{self, Kind};
@@ -133,10 +134,12 @@ struct State {
     target: Option<String>,
     target_entry: Option<String>,
     panes: std::collections::HashMap<String, usize>,
+    /// What is wrong here, shown under the title until it is fixed.
+    warnings: Vec<String>,
 }
 
 /// "Dec 4" in local time.
-fn date(secs: u64) -> String {
+pub fn date(secs: u64) -> String {
     let t = secs as libc::time_t;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     unsafe { libc::localtime_r(&t, &mut tm) };
@@ -230,6 +233,19 @@ impl State {
             .and_then(herdr::pane_account)
             .and_then(|(k, a)| usage::entry_for(&entries, k, a.as_ref()).map(Entry::key));
         self.panes = herdr::pane_counts(&entries);
+        self.warnings.clear();
+        if let Some(agent) = self.target.as_deref().and_then(herdr::pane_agent)
+            && health::signed_out(&agent)
+        {
+            self.warnings.push(format!(
+                "⚠ {} in this pane is not signed in. Select an account and press s",
+                agent.kind.as_str()
+            ));
+        }
+        if health::keychain_locked() {
+            self.warnings
+                .push("⚠ the macOS Keychain is locked for this session (hacc doctor tells more)".into());
+        }
     }
 
     /// Puts what the other machines last answered after this machine's rows.
@@ -536,13 +552,17 @@ impl State {
         let w = w.saturating_sub(1);
         let mut o = String::from("\x1b[H\x1b[2J");
         o += &self.header(w);
-        o += "\r\n\r\n";
+        o += "\r\n";
+        for warning in &self.warnings {
+            o += &format!(" \x1b[33m{}\x1b[0m\r\n", cut(warning, w.saturating_sub(1)));
+        }
+        o += "\r\n";
         let (lines, sel) = self.body(w);
         let help = self.footer(w);
         // The rule, the help, and the line the cursor rests on after the last line break: one
         // line more than the box has would scroll the top line away.
         let footer = 2 + help.len() + usize::from(!self.note.is_empty());
-        let room = h.saturating_sub(2 + footer).max(3);
+        let room = h.saturating_sub(2 + self.warnings.len() + footer).max(3);
         // Scroll so the selected account is fully visible.
         let mut top = 0;
         if sel.end > room {
@@ -1004,6 +1024,7 @@ pub fn run() {
         target: var("HACC_TARGET_PANE"),
         target_entry: None,
         panes: Default::default(),
+        warnings: Vec::new(),
     };
     st.load();
     let Some(term) = Term::raw() else {

@@ -3,6 +3,7 @@
 
 mod claude;
 mod codex;
+mod health;
 mod herdr;
 mod pty;
 mod remote;
@@ -40,6 +41,7 @@ hacc (herdr-accounts): several Claude Code and Codex accounts side by side
   hacc ui                                the accounts box (herdr opens it as a popup)
   hacc bar [--icons]                    one status line for herdr's tab bar (--icons: Nerd Font logos)
   hacc init <zsh|bash>                   print the shell hook
+  hacc doctor [--fix]                    why an agent could miss its account (--fix: drop an older login copy)
   hacc env <claude|codex> NAME           print the exports that start a new process on NAME
   hacc contract                          print the interface version other tools check
   hacc retro [on|off] [--json]           which account agent starts used; records nothing until on
@@ -91,6 +93,12 @@ pub fn cmd_list() {
         );
     }
     println!("\n● this shell  ★ new shells  ○ no name yet (hacc adopt)");
+    if let Some(p) = health::shell_problem() {
+        println!("\n⚠ {p}");
+    }
+    if health::keychain_locked() {
+        println!("\n⚠ {}", health::KEYCHAIN_LOCKED);
+    }
 }
 
 /// Splits `[claude|codex] NAME REST...`.
@@ -193,7 +201,8 @@ fn cmd_use(args: &[String]) {
     if !args.iter().any(|a| a == "--default") {
         die(
             "`hacc use NAME` changes this shell through the shell hook, which is not loaded here.\n  \
-             Add `eval \"$(hacc init zsh)\"` to ~/.zshenv, or use `hacc use NAME --default` or `hacc run NAME`.",
+             Add this line to ~/.zshenv, or use `hacc use NAME --default` or `hacc run NAME`:\n    \
+             [ -x \"$HOME/.local/bin/hacc\" ] && eval \"$(\"$HOME/.local/bin/hacc\" init zsh)\"",
         );
     }
     for (kind, a) in picks {
@@ -258,7 +267,9 @@ fn cmd_env_for(args: &[String]) {
 }
 
 /// `@HACC@` becomes this binary's path, so the hook never runs some other `hacc` on PATH.
-const HOOK: &str = r#"_hacc_env() { eval "$(@HACC@ env)"; }
+/// HACC_HOOK tells hacc that this shell has it.
+const HOOK: &str = r#"export HACC_HOOK=1
+_hacc_env() { eval "$(@HACC@ env)"; }
 _hacc_env
 hacc() {
   if [ "${1:-}" = use ]; then
@@ -269,7 +280,20 @@ hacc() {
   fi
   @HACC@ "$@"; local s=$?; _hacc_env; return $s
 }
+function claude { @HACC@ _preflight claude "$@"; [ $? = 3 ] && return 3; command claude "$@"; }
+function codex { @HACC@ _preflight codex "$@"; [ $? = 3 ] && return 3; command codex "$@"; }
 "#;
+
+/// Exit 3 when the agent must not start; anything else lets the hook start it.
+fn cmd_preflight(args: &[String]) {
+    let Some((kind, rest)) = args.split_first().and_then(|(k, r)| Some((Kind::parse(k)?, r))) else {
+        return;
+    };
+    if let Some(why) = health::preflight(kind, rest) {
+        eprintln!("{why}");
+        std::process::exit(3);
+    }
+}
 
 /// The account a name picks (None: the CLI's own login, which needs `claude` or `codex`).
 fn pick(kind: Option<Kind>, name: &str) -> (Kind, Option<Account>) {
@@ -483,6 +507,7 @@ fn main() {
         Some("env") => cmd_env_for(rest),
         Some("contract") => println!("horch-accounts 1"),
         Some("retro") => retro::cmd(rest),
+        Some("doctor") => std::process::exit(i32::from(!health::doctor(rest.iter().any(|a| a == "--fix")))),
         Some("init") => match rest.first().map(String::as_str) {
             Some("zsh" | "bash") => {
                 let exe = std::env::current_exe().unwrap_or_else(|e| die(e.to_string()));
@@ -492,6 +517,7 @@ fn main() {
         },
         Some("login-code") => pty::send_code(&store::root().join("tmp")),
         Some("_use") => cmd_hook_use(rest),
+        Some("_preflight") => cmd_preflight(rest),
         Some("_hook") => herdr::hook(),
         Some("_sweep") => herdr::sweep(),
         Some("_refresh") => usage::refresh_due(),

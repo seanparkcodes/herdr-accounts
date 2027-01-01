@@ -53,4 +53,5 @@ else
   echo "hacc: installed from $got at $PWD/bin/hacc ($link exists and was left alone)"
 fi
 echo 'hacc: to pick accounts per shell or pane, add this line to ~/.zshenv (or ~/.bashrc with "init bash"):'
-echo '  command -v hacc >/dev/null && eval "$(hacc init zsh)"'
+echo '  [ -x "$HOME/.local/bin/hacc" ] && eval "$("$HOME/.local/bin/hacc" init zsh)"'
+echo 'hacc: the full path matters: a shell started without ~/.local/bin on PATH would skip the hook.'

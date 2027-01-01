@@ -7,6 +7,7 @@ use std::process::Command;
 
 use serde_json::Value;
 
+use crate::health;
 use crate::store::{self, Account, Kind};
 use crate::usage::{self, Entry};
 use crate::util::{die, run, sh_quote, sh_word, short_hostname, var};
@@ -29,7 +30,7 @@ pub fn herdr_json(args: &[&str]) -> Option<Value> {
 
 /// The environment a process started with (macOS `ps -E`, Linux /proc). Values only matter for
 /// our two path variables; nothing here is printed or stored.
-fn process_env_var(pid: u64, name: &str) -> Option<String> {
+pub fn process_env_var(pid: u64, name: &str) -> Option<String> {
     if cfg!(target_os = "linux") {
         let env = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
         let prefix = format!("{name}=");
@@ -201,9 +202,10 @@ pub fn pane_account(pane: &str) -> Option<(Kind, Option<Account>)> {
 const WARN: f64 = 80.0;
 const CRIT: f64 = 95.0;
 
-/// Sets the pane's sidebar tokens: `$hacc_host`, `$hacc_kind` and `$hacc_account` always, and
-/// `$hacc_warn` (80%+) or `$hacc_crit` (95%+) only near a limit, so a config can color them.
-fn label_pane(pane: &str, e: &Entry, reading: &usage::Reading) {
+/// Sets the pane's sidebar tokens: `$hacc_host`, `$hacc_kind` and `$hacc_account` always,
+/// `$hacc_problem` when its agent is not signed in (its account then reads `⚠ …`),
+/// and `$hacc_warn` (80%+) or `$hacc_crit` (95%+) only near a limit, so a config can color them.
+fn label_pane(pane: &str, e: &Entry, reading: &usage::Reading, signed_out: bool) {
     let mut args: Vec<String> = ["pane", "report-metadata", pane, "--source", PLUGIN_ID]
         .iter()
         .map(|s| s.to_string())
@@ -218,8 +220,17 @@ fn label_pane(pane: &str, e: &Entry, reading: &usage::Reading) {
         "--token".into(),
         format!("hacc_kind={}", e.kind.as_str()),
         "--token".into(),
-        format!("hacc_account={}", e.name()),
+        if signed_out {
+            format!("hacc_account=⚠ {}", e.name())
+        } else {
+            format!("hacc_account={}", e.name())
+        },
     ]);
+    if signed_out {
+        args.extend(["--token".into(), format!("hacc_problem={}", health::NOT_SIGNED_IN)]);
+    } else {
+        args.extend(["--clear-token".into(), "hacc_problem".into()]);
+    }
     let peak = usage::peak(reading).filter(|(_, p)| *p >= WARN);
     for (token, hit) in [
         ("hacc_warn", peak.as_ref().filter(|(_, p)| *p < CRIT)),
@@ -233,13 +244,35 @@ fn label_pane(pane: &str, e: &Entry, reading: &usage::Reading) {
     let _ = run(Command::new(herdr()).args(&args), None);
 }
 
-fn label(pane: &str, entries: &[Entry]) {
-    let Some((kind, store)) = pane_account(pane) else {
-        return;
-    };
-    if let Some(e) = usage::entry_for(entries, kind, store.as_ref()) {
-        label_pane(pane, e, &usage::cached(e));
+/// Labels the agent in `pane` and returns it with whether it is not signed in.
+fn label(pane: &str, entries: &[Entry]) -> Option<(PaneAgent, bool)> {
+    let agent = pane_agent(pane)?;
+    let signed_out = health::signed_out(&agent);
+    match usage::entry_for(entries, agent.kind, agent.store.as_ref()) {
+        Some(e) => label_pane(pane, e, &usage::cached(e), signed_out),
+        // The CLI's own login, whose owner hacc cannot tell: `○ ?`, not a name it once had.
+        None if agent.store.is_none() => {
+            let unknown = Entry {
+                kind: agent.kind,
+                account: None,
+                email: None,
+                plan: None,
+                is_login: true,
+                stale: false,
+            };
+            label_pane(pane, &unknown, &usage::Reading::default(), signed_out);
+        }
+        None => {}
     }
+    Some((agent, signed_out))
+}
+
+/// A notification in herdr.
+pub fn notify(title: &str, body: &str) {
+    let _ = run(
+        Command::new(herdr()).args(["notification", "show", title, "--body", body]),
+        None,
+    );
 }
 
 /// `hacc _hook`: herdr calls this when an agent appears in a pane or changes state.
@@ -253,7 +286,9 @@ pub fn hook() {
         return;
     }
     let entries = usage::entries();
-    label(pane, &entries);
+    if let Some((agent, true)) = label(pane, &entries) {
+        health::tell_signed_out(pane, &agent, data["agent_status"].as_str());
+    }
     // A turn just ended: usage moved, so read it again if it is due (in the background).
     if matches!(data["agent_status"].as_str(), Some("idle" | "done") | None) {
         usage::refresh_in_background(&entries);
@@ -261,7 +296,7 @@ pub fn hook() {
 }
 
 /// Agent panes running Claude Code or Codex.
-fn agent_panes() -> Vec<String> {
+pub fn agent_panes() -> Vec<String> {
     let Some(list) = herdr_json(&["pane", "list"]) else {
         return vec![];
     };
@@ -278,7 +313,7 @@ fn agent_panes() -> Vec<String> {
 /// changes state, so a changed name (adopt, rename, rm) is written here.
 pub fn relabel(entries: &[Entry]) {
     for pane in agent_panes() {
-        label(&pane, entries);
+        let _ = label(&pane, entries);
     }
 }
 

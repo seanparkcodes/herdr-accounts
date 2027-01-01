@@ -7,10 +7,10 @@ BIN=$PWD/target/release/hacc
 [ -x "$BIN" ] || { echo "build first: cargo build --release" >&2; exit 1; }
 
 T=$(mktemp -d)
-trap 'kill $SLEEPER $ON_LOGIN $AGENT 2>/dev/null; wait 2>/dev/null; rm -rf "$T"' EXIT
-SLEEPER= ON_LOGIN= AGENT=
+trap 'kill $SLEEPER $ON_LOGIN $AGENT $STRAY $NOBODY 2>/dev/null; wait 2>/dev/null; rm -rf "$T"' EXIT
+SLEEPER= ON_LOGIN= AGENT= STRAY= NOBODY=
 export HOME=$T/home USER=hacc-guard-nobody HACC_HOME=$T/data
-unset HERDR_ACTIVE_PANE_ID HERDR_PANE_ID HERDR_PLUGIN_CONTEXT_JSON CLAUDE_CONFIG_DIR CLAUDE_SECURESTORAGE_CONFIG_DIR CODEX_HOME HACC_CLAUDE HACC_CODEX HACC_CLAUDE_ACTIVE HACC_CODEX_ACTIVE XDG_DATA_HOME
+unset HERDR_ACTIVE_PANE_ID HERDR_PANE_ID HERDR_PLUGIN_CONTEXT_JSON CLAUDE_CONFIG_DIR CLAUDE_SECURESTORAGE_CONFIG_DIR CODEX_HOME HACC_CLAUDE HACC_CODEX HACC_CLAUDE_ACTIVE HACC_CODEX_ACTIVE HACC_HOOK HACC_SECURITY_BIN XDG_DATA_HOME
 mkdir -p "$HOME/.codex/sessions/2026/12/07" "$T/fake"
 # Never the real herdr: commands that relabel panes would write this throwaway HOME's names on them.
 export HERDR_BIN_PATH=$T/fake/herdr
@@ -73,6 +73,8 @@ run use work --default >/dev/null
 check "use --default records the default" 'grep -q "\"claude\": \"work\"" "$HACC_HOME/default.json"'
 env_out=$(run env)
 check "env exports the account's store dir" 'echo "$env_out" | grep -q "CLAUDE_SECURESTORAGE_CONFIG_DIR=.*accounts/aaaa"'
+check "a shell without the hook is told the default does not reach it" '"$BIN" | grep -q "this shell has no hacc hook, so claude here won.t use work. Run hacc doctor"'
+check "a shell with the hook is not" '! bash -c "eval \"\$(\"\$0\" init bash)\"; hacc" "$BIN" | grep -q "has no hacc hook"'
 check "HACC_CLAUDE=login overrides the default" 'HACC_CLAUDE=login HACC_CLAUDE_ACTIVE=work "$BIN" env | grep -q "^unset CLAUDE_SECURESTORAGE_CONFIG_DIR"'
 run use login claude --default >/dev/null
 check "use login --default clears it" '[ -z "$("$BIN" env)" ]'
@@ -123,7 +125,7 @@ pid=$SLEEPER
 case "\$1 \$2" in
   "pane list") printf '{"result":{"panes":[{"pane_id":"w1:p0","agent":"claude"},{"pane_id":"w1:p1","agent":"claude"}]}}' ;;
   "pane process-info") printf '{"result":{"process_info":{"foreground_processes":[{"pid":'\$pid',"name":"claude","argv0":"claude","cwd":"/"}]}}}' ;;
-  "pane report-metadata") echo "\$*" >> "$T/herdr.log" ;;
+  "pane report-metadata"|"notification show") echo "\$*" >> "$T/herdr.log" ;;
 esac
 EOF
 chmod +x "$T/fake/herdr"
@@ -136,6 +138,24 @@ HERDR_BIN_PATH=$T/fake/herdr HERDR_PLUGIN_EVENT_JSON='{"data":{"pane_id":"w1:p1"
 check "the hook ignores other agents" '[ "$(wc -l < "$T/herdr.log")" -eq 1 ]'
 b=$(HERDR_BIN_PATH=$T/fake/herdr HERDR_PANE_ID=w1:p1 "$BIN" bar)
 check "bar shows each account's fullest limit" 'echo "$b" | grep -q "^\\[claude\\] ○ main@example.com ? · work ?  \\[codex\\] side ?$"'
+
+# --- a pane whose agent is not signed in ---
+# w1:p0 runs on the CLI login with none of the hook's variables: its shell skipped the hook.
+hook() { HERDR_BIN_PATH=$T/fake/herdr HERDR_PLUGIN_EVENT_JSON="{\"data\":{\"pane_id\":\"$1\",\"agent\":\"claude\",\"agent_status\":\"idle\"}}" "$BIN" _hook; }
+run use work --default >/dev/null
+: > "$T/herdr.log"
+hook w1:p0
+check "a pane signed in on a login other than the default is left alone" 'grep "w1:p0 " "$T/herdr.log" | grep -q "hacc_account=○ main@example.com --clear-token hacc_problem" && ! grep -q "^notification show" "$T/herdr.log"'
+mv "$HOME/.claude/.credentials.json" "$T/creds.keep"
+hook w1:p0
+check "a pane whose agent is not signed in is marked" 'grep "^pane report-metadata w1:p0 " "$T/herdr.log" | tail -1 | grep -q "hacc_account=⚠ ○ main@example.com --token hacc_problem=not signed in --"'
+check "the person is told once, with an account that works" '[ "$(grep -c "^notification show" "$T/herdr.log")" -eq 1 ] && grep "^notification show" "$T/herdr.log" | grep -q "claude is not signed in (w1:p0) --body Fix: hacc switch claude work --pane w1:p0"'
+hook w1:p0
+check "and not again for the same agent" '[ "$(grep -c "^notification show" "$T/herdr.log")" -eq 1 ]'
+hook w1:p1
+check "a pane on its account is not marked" 'grep "w1:p1 " "$T/herdr.log" | grep -q "hacc_account=work --clear-token hacc_problem"'
+mv "$T/creds.keep" "$HOME/.claude/.credentials.json"
+run use login claude --default >/dev/null
 
 # --- adopting the CLI's own login ---
 run adopt claude main >/dev/null
@@ -195,6 +215,48 @@ check "it is not shown twice once another account is the default" '! "$BIN" | gr
 run use claude login --default >/dev/null
 rm -rf "$HACC_HOME/accounts/cccc"
 
+# --- doctor ---
+printf '. "$HOME/.cargo/env"\nexport SECRET_THING=%s\ncommand -v hacc >/dev/null && eval "$(hacc init zsh)"\n' "$SECRET" > "$HOME/.zshenv"
+out=$("$BIN" doctor 2>&1); rc=$?
+check "doctor finds a hook line that depends on PATH, and says what to write instead" 'echo "$out" | grep -q "~/.zshenv:3 finds hacc through PATH" && echo "$out" | grep -qF "[ -x \"\$HOME/.local/bin/hacc\" ] && eval \"\$(\"\$HOME/.local/bin/hacc\" init zsh)\"" && [ $rc -ne 0 ]'
+check "doctor never prints a dotfile's other lines" '! echo "$out" | grep -q "SECRET_THING\|$SECRET"'
+check "doctor says when this shell has no hook" 'echo "$out" | grep -q "this shell has no hacc hook"'
+printf '[ -x "$HOME/.local/bin/hacc" ] && eval "$("$HOME/.local/bin/hacc" init zsh)"\n' > "$HOME/.zshenv"
+check "an absolute hook line passes" '! "$BIN" doctor 2>&1 | grep -q "finds hacc through PATH"'
+check "doctor names each account and whether its login can be read here" '"$BIN" doctor 2>&1 | grep -q "✓ claude extra: signed in"'
+rm "$HOME/.zshenv"
+
+# --- a login kept in the Keychain and in a file (macOS) ---
+if [ "$(uname)" = Darwin ]; then
+  xdir=$(dirname "$(grep -l '"extra"' "$HACC_HOME"/accounts/*/account.json)")
+  svc="Claude Code-credentials-$(printf %s "$xdir" | shasum -a 256 | cut -c1-8)"
+  cat > "$T/fake/security" <<EOF
+#!/bin/sh
+# Only the extra account has a Keychain item, written on Dec 17; FAKE_KC_LOCKED locks the Keychain.
+case "\$1" in
+  show-keychain-info) [ -n "\${FAKE_KC_LOCKED:-}" ] && exit 36; [ -n "\${FAKE_KC_MISSING:-}" ] && exit 37; exit 0 ;;
+  find-generic-password|delete-generic-password)
+    [ "\$3" = "$svc" ] || exit 44
+    if [ "\$1" = delete-generic-password ]; then echo "delete \$3" >> "$T/security.log"; exit 0; fi
+    case " \$* " in
+      *" -w "*) [ -n "\${FAKE_KC_LOCKED:-}" ] && exit 36; printf '{"claudeAiOauth":{"accessToken":"kc","expiresAt":500}}\n' ;;
+      *) printf '    "mdat"<timedate>=0x00  "20261217102806Z\\000"\n' ;;
+    esac ;;
+esac
+EOF
+  chmod +x "$T/fake/security"
+  export HACC_SECURITY_BIN=$T/fake/security
+  out=$("$BIN" doctor 2>&1)
+  check "doctor finds a login kept twice and says which copy is older" 'echo "$out" | grep -q "claude extra: kept twice, in the Keychain (Dec 17) and in a file (" && echo "$out" | grep -q "the Keychain copy is older"'
+  "$BIN" doctor --fix >/dev/null 2>&1
+  check "doctor --fix removes the older copy" 'grep -qF "delete $svc" "$T/security.log" && [ -f "$xdir/.credentials.json" ]'
+  out=$(FAKE_KC_LOCKED=1 "$BIN" 2>&1)
+  check "the list says when the Keychain is locked for this session" 'echo "$out" | grep -q "the macOS Keychain is locked for this session"'
+  check "doctor says it too" 'FAKE_KC_LOCKED=1 "$BIN" doctor 2>&1 | grep -q "the macOS Keychain is locked for this session"'
+  check "a Keychain that fails for another reason is not called locked" '! FAKE_KC_MISSING=1 "$BIN" 2>&1 | grep -q "Keychain is locked"'
+  unset HACC_SECURITY_BIN
+fi
+
 # --- another machine ---
 # ssh is a stand-in that runs the command here, as a machine with a home and accounts of its own.
 mkdir -p "$T/far/home" "$T/farbin"
@@ -245,6 +307,26 @@ echo idle > "$T/status"
 HERDR_BIN_PATH=$T/fake/herdr2 "$BIN" switch claude login --pane w1:p2 >/dev/null 2>&1
 check "switch restarts the agent on the account, same conversation" '! kill -0 $AGENT 2>/dev/null && grep -q "env -u CLAUDE_SECURESTORAGE_CONFIG_DIR -u HACC_CLAUDE_ACTIVE HACC_CLAUDE=.login. claude .*--resume 0123abcd-0000-4000-8000-00000000beef" "$T/run.log"'
 check "switch keeps the permission mode the agent was started with" 'grep -q "claude --dangerously-skip-permissions --permission-mode=plan --resume 0123abcd-0000-4000-8000-00000000beef$" "$T/run.log"'
+
+# --- doctor lists panes whose agent is not signed in ---
+(cd / && "$T/claude" & echo $! > "$T/stray.pid")
+STRAY=$(cat "$T/stray.pid")
+cat > "$T/fake/herdr4" <<EOF
+#!/bin/sh
+case "\$1 \$2" in
+  "pane list") printf '{"result":{"panes":[{"pane_id":"w1:p3","agent":"claude"}]}}' ;;
+  "pane process-info") kill -0 $STRAY 2>/dev/null && printf '{"result":{"process_info":{"foreground_processes":[{"pid":$STRAY,"name":"claude","argv0":"claude","argv":["claude"],"cwd":"/"}]}}}' || printf '{"result":{"process_info":{"foreground_processes":[]}}}' ;;
+esac
+EOF
+chmod +x "$T/fake/herdr4"
+sleep 0.3
+run use claude extra --default >/dev/null
+check "doctor does not list a pane that is signed in" '! HERDR_BIN_PATH=$T/fake/herdr4 "$BIN" doctor 2>&1 | grep -q "pane w1:p3"'
+mv "$HOME/.claude/.credentials.json" "$T/creds.keep"
+out=$(HERDR_BIN_PATH=$T/fake/herdr4 "$BIN" doctor 2>&1)
+mv "$T/creds.keep" "$HOME/.claude/.credentials.json"
+check "doctor lists a pane whose agent is not signed in, with the command that fixes it" 'echo "$out" | grep -q "⚠ pane w1:p3: claude is not signed in. Fix: hacc switch claude extra --pane w1:p3"'
+run use claude login --default >/dev/null
 
 # --- opening a pane beside an agent ---
 cat > "$T/fake/herdr3" <<EOF
@@ -340,6 +422,83 @@ check "retro --json gives the events, and --since bounds them" '"$BIN" retro --j
 "$BIN" retro off > /dev/null
 "$BIN" env claude extra > /dev/null
 check "retro off records nothing more" '[ "$(wc -l < "$events" | tr -d " ")" = 2 ]'
+
+# --- who the CLI's own login is ---
+# Claude writes the account it runs on into the shared oauthAccount, also when it runs on an
+# account's own store. Only the login's own credentials say whose the CLI login is.
+whohome() { # dir: a home whose CLI login is main (u-main), and an account work (u-work)
+  mkdir -p "$1/home/.claude" "$1/data/accounts/dddd"
+  printf '{"claudeAiOauth":{"accessToken":"a","expiresAt":1000,"accountUuid":"u-main"}}' > "$1/home/.claude/.credentials.json"
+  printf '{"oauthAccount":{"emailAddress":"main@example.com","accountUuid":"u-main"}}' > "$1/home/.claude.json"
+  printf '{"id":"dddd","kind":"claude","name":"work","email":"work@example.com"}' > "$1/data/accounts/dddd/account.json"
+  printf '{"claudeAiOauth":{"accessToken":"b","expiresAt":1000,"accountUuid":"u-work"}}' > "$1/data/accounts/dddd/.credentials.json"
+}
+ranon() { printf '{"oauthAccount":{"emailAddress":"work@example.com","accountUuid":"u-work"}}' > "$1/home/.claude.json"; }
+whohome "$T/who1"
+w1() { HOME=$T/who1/home HACC_HOME=$T/who1/data "$BIN" "$@"; }
+check "the CLI login is who the shared identity says while the two agree" 'w1 | grep -q "○ main@example.com"'
+ranon "$T/who1"
+check "after another account's process wrote the shared identity, the CLI login is still who it was" 'w1 | grep -q "○ main@example.com" && ! w1 | grep -q "○ work@example.com"'
+whohome "$T/who2"; ranon "$T/who2"
+w2() { HOME=$T/who2/home HACC_HOME=$T/who2/data "$BIN" "$@"; }
+check "a CLI login nobody has seen named is not given another account's name" '! w2 | grep -q "○ work@example.com"'
+"$T/claude" & NOBODY=$!
+cat > "$T/fake/herdr5" <<EOF
+#!/bin/sh
+case "\$1 \$2" in
+  "pane process-info") printf '{"result":{"process_info":{"foreground_processes":[{"pid":$NOBODY,"name":"claude","argv0":"claude","cwd":"/"}]}}}' ;;
+  "pane report-metadata") echo "\$*" >> "$T/who.log" ;;
+esac
+EOF
+chmod +x "$T/fake/herdr5"
+sleep 0.3
+HERDR_BIN_PATH=$T/fake/herdr5 HERDR_PLUGIN_EVENT_JSON='{"data":{"pane_id":"w1:p7","agent":"claude","agent_status":"idle"}}' w2 _hook
+check "its panes say the owner is unknown instead of keeping an old name" 'grep -q "w1:p7 .*--token hacc_account=○ ? " "$T/who.log"'
+whohome "$T/who3"; ranon "$T/who3"; rm "$T/who3/home/.claude/.credentials.json"
+check "nor is a CLI login that cannot be read here" '! HOME=$T/who3/home HACC_HOME=$T/who3/data "$BIN" | grep -q "○ work@example.com"'
+
+# --- an agent never starts without a login it can read ---
+P=$T/pf
+mkdir -p "$P/home/.claude" "$P/home/.codex" "$P/bin"
+ln -s "$T/fake/claude" "$P/bin/claude"
+ln -s "$T/fake/codex" "$P/bin/codex"
+printf '#!/bin/sh\nexit 44\n' > "$P/nosec"
+chmod +x "$P/nosec"
+(
+  HACC_HOME=$P/data
+  mkacct p1 claude work work@example.com
+  printf '{"claudeAiOauth":{"accessToken":"%s","expiresAt":1000}}' "$SECRET" > "$HACC_HOME/accounts/p1/.credentials.json"
+  mkacct p2 claude gone gone@example.com
+  mkacct p3 codex side side@example.com
+  printf '{"tokens":{"id_token":"x.%s.y"}}' "$claims" > "$HACC_HOME/accounts/p3/auth.json"
+)
+pf() { # bash with the hook, on a home whose CLI logins are empty and whose Keychain has nothing
+  env HOME="$P/home" HACC_HOME="${PF_DATA:-$P/data}" HACC_SECURITY_BIN="$P/nosec" PATH="$P/bin:$PATH" \
+    bash -c "eval \"\$(${PF_INIT:-\"\$0\" init bash})\"; $1" "$BIN" 2>&1
+}
+out=$(pf 'hacc use work >/dev/null; claude hi; echo "rc=$?"')
+check "an account whose login can be read starts as before" 'echo "$out" | grep -q "store=.*accounts/p1 .*args=hi" && echo "$out" | grep -q "rc=0"'
+out=$(pf 'export CLAUDE_SECURESTORAGE_CONFIG_DIR=$HACC_HOME/accounts/p2; claude hi; echo "rc=$?"')
+check "an account whose login cannot be read does not start, and says how to fix it" '! echo "$out" | grep -q "store=" && echo "$out" | grep -q "hacc login claude gone" && echo "$out" | grep -q "rc=3"'
+check "it also says how to start anyway" 'echo "$out" | grep -q "command claude"'
+out=$(pf 'export CLAUDE_SECURESTORAGE_CONFIG_DIR=$HACC_HOME/accounts/p2; claude --version; claude auth login; claude mcp list')
+check "commands that start no agent are never stopped" '[ "$(echo "$out" | grep -c "store=")" -eq 2 ] && echo "$out" | grep -q "Login successful"'
+rm -f "$P/data/accounts/p2/.credentials.json"
+out=$(pf 'claude; echo "rc=$?"')
+check "the CLI login it cannot read does not start, and an account that works is offered" '! echo "$out" | grep -q "store=" && echo "$out" | grep -q "hacc use claude work" && echo "$out" | grep -q "rc=3"'
+out=$(pf 'export ANTHROPIC_API_KEY=k; claude')
+check "a login given in the environment is left to the CLI" 'echo "$out" | grep -q "store=none"'
+out=$(pf 'codex; echo "rc=$?"; codex login --help')
+check "codex is held to the same rule" 'echo "$out" | grep -q "hacc use codex side" && echo "$out" | grep -q "rc=3" && echo "$out" | grep -q "args=login --help"'
+out=$(PF_DATA=$P/empty pf 'claude')
+check "with no account in hacc, the CLI is left to sign in on its own" 'echo "$out" | grep -q "store=none"'
+out=$(PF_INIT='"$0" init bash | sed "s#$0#/nonexistent/hacc#g"' pf 'claude 2>/dev/null')
+check "a hacc that cannot run never stops the agent" 'echo "$out" | grep -q "store=none"'
+if command -v zsh >/dev/null; then
+  printf 'alias claude="claude --flag"\neval "$("$1" init zsh)"\nhacc use work >/dev/null\nclaude\n' > "$P/z.zsh"
+  out=$(env HOME="$P/home" HACC_HOME="$P/data" HACC_SECURITY_BIN="$P/nosec" PATH="$P/bin:$PATH" zsh -f "$P/z.zsh" "$BIN" 2>&1)
+  check "in zsh, an alias for claude still goes through the check" 'echo "$out" | grep -q "store=.*accounts/p1 .*args=--flag" && ! echo "$out" | grep -qi "error\|alias"'
+fi
 
 # --- privacy ---
 perms=$(find "$HACC_HOME" -maxdepth 1 -type d -perm -005 | wc -l | tr -d ' ')
