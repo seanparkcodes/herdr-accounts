@@ -313,7 +313,7 @@ pub fn agent_panes() -> Vec<String> {
 /// changes state, so a changed name (adopt, rename, rm) is written here.
 pub fn relabel(entries: &[Entry]) {
     for pane in agent_panes() {
-        let _ = label(&pane, entries);
+        label(&pane, entries);
     }
 }
 

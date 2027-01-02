@@ -266,13 +266,13 @@ fn is_herdr_server(args: &str) -> bool {
     words.next().is_some_and(|w| w.rsplit('/').next() == Some("herdr")) && words.next() == Some("server")
 }
 
-/// How the herdr server this process runs under was started: over ssh, and whether its PATH
-/// finds hacc. None outside herdr.
+/// How the herdr server was started: over ssh, and whether its PATH finds hacc.
 struct Server {
     over_ssh: bool,
     finds_hacc: bool,
 }
 
+/// The herdr server this process runs under; None outside herdr.
 fn herdr_server() -> Option<Server> {
     let mut pid = std::process::id() as u64;
     for _ in 0..64 {
