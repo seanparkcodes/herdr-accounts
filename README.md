@@ -56,12 +56,17 @@ account can be continued on another.
    herdr plugin install seanparkcodes/herdr-accounts
    ```
 
-2. Add the shell hook to `~/.zshenv` (or `~/.bashrc` with `init bash`). It lets `hacc use` change
-   the current shell:
+2. Add the shell hook to `~/.zshenv` (or `~/.bashrc` with `init bash`). It gives each new shell
+   the default account and lets `hacc use` change the current shell:
 
    ```sh
-   command -v hacc >/dev/null && eval "$(hacc init zsh)"
+   [ -x "$HOME/.local/bin/hacc" ] && eval "$("$HOME/.local/bin/hacc" init zsh)"
    ```
+
+   Give the full path, not a bare `hacc`. `~/.zshenv` runs before the files that usually put
+   `~/.local/bin` on PATH, and a herdr server started over ssh gives its panes a short PATH. A hook
+   line that looks hacc up on PATH is then skipped without a word, and agents in those shells run on
+   the CLI's own login instead of your default. `hacc doctor` finds such lines.
 
 3. Name the login each CLI already has, and add your other accounts:
 
@@ -109,7 +114,7 @@ tab_bar_right = [
 [ui.sidebar.agents]
 rows = [
   ["state_icon", "workspace", "tab"],   # keep your own rows; add the one below
-  ["$hacc_host", "$hacc_kind", "$hacc_account",
+  ["$hacc_host", "$hacc_kind", "$hacc_account", { token = "$hacc_problem", fg = "#e06c75", bold = true },
    { token = "$hacc_warn", fg = "#e5c07b", bold = true }, { token = "$hacc_crit", fg = "#e06c75", bold = true },
    "terminal_title_stripped"],
 ]
@@ -129,6 +134,9 @@ Fix the login test`:
   names its machine. herdr's own `machine` token is not used because it says `Local` for the
   machine the client runs on, whatever that machine is called.
 - `$hacc_kind` is `claude` or `codex`, and `$hacc_account` is the account's name.
+- `$hacc_problem` appears only when the agent is not signed in: `not signed in`.
+  `$hacc_account` then starts with `⚠`. See
+  [When an agent is not signed in](#when-an-agent-is-not-signed-in).
 - `$hacc_warn` and `$hacc_crit` appear only when the fullest limit reaches 80% or 95%.
 - `terminal_title_stripped` is the agent's terminal title, usually the topic of its conversation.
 
@@ -144,6 +152,56 @@ Fix the login test`:
 - **Usage** is read in the background, at most every 10 minutes per account, so the tab bar never
   waits for the network. When a provider refuses a read, the last numbers stay on screen and hacc
   waits longer before asking again.
+
+## When an agent is not signed in
+
+### An agent never starts without a login
+
+The shell hook wraps `claude` and `codex`. Just before an agent starts, hacc checks that this
+shell can read the login it would run on. If it cannot, and hacc has accounts for that CLI, the
+agent does not start, and you see why and what to run:
+
+```
+hacc: claude did not start: it has no login here (the Keychain is locked).
+  Fix: hacc use claude sean
+  To start it anyway: command claude
+```
+
+Commands that start no agent (`claude auth login`, `codex login`, `--version`, `mcp`, …) are never
+stopped, nor is a CLI given a login in the environment (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, …).
+With no account in hacc, the CLI signs in on its own as usual. If hacc itself cannot run, the agent
+starts. Aliases such as `alias claude='claude --flag'` still go through the check; running the
+binary by its full path does not.
+
+### Agents that are already running
+
+An agent started some other way, such as by full path, is not checked before it starts. hacc
+checks every agent it sees in herdr and marks one that is not signed in: the pane reads
+`⚠ … not signed in`, herdr shows a notification once with the command that fixes it, and the
+accounts box says to select an account and press `s`. An agent signed in on any account, the
+default or not, is left alone.
+
+`hacc doctor` lists every cause with its fix, and exits 1 if there is one: the hook in this shell,
+hook lines that depend on PATH, how herdr's server was started, a locked Keychain, each account's
+login, a Claude login kept in two places, and every pane whose agent is not signed in.
+
+### macOS and ssh
+
+A process started over ssh runs in a session that cannot open the login Keychain. When herdr's
+server is started that way, for example by connecting to the machine with `herdr --remote` right
+after it boots, every pane it starts inherits the problem:
+
+- A login kept in the Keychain, such as the CLI's own login made at the Mac, cannot be read. An
+  agent on it fails with "Not logged in".
+- A login made from such a session goes to `<account dir>/.credentials.json` instead. If the
+  account also has a Keychain copy, the two drift apart. Claude reads the Keychain copy whenever
+  it can, even when the file copy is newer (seen with Claude Code 2.1), so the same account works
+  over ssh and fails at the Mac, or the other way round. hacc reads the copy Claude would read,
+  and `hacc doctor --fix` removes the older copy.
+- The server's PATH is short, which is why the hook line needs the full path.
+
+hacc says so in `hacc`, `hacc doctor` and the accounts box. To avoid it, start herdr's server from
+the Mac's own session (for example with a LaunchAgent) before any ssh client connects.
 
 ## Other machines
 
@@ -212,6 +270,7 @@ Give `claude` or `codex` before a name only when both CLIs have an account by th
 | `hacc usage [NAME] [--refresh] [--json]` | Every limit with its reset time |
 | `hacc env claude\|codex NAME` | Print the `unset`/`export` lines that start a new process in this shell on NAME |
 | `hacc contract` | Print the interface version other tools check |
+| `hacc doctor [--fix]` | Every reason an agent could miss its account, with the fix. `--fix` removes the older copy of a login kept twice |
 | `hacc retro [on\|off] [--since T] [--until T] [--json]` | Which account agent starts used and how usage reads went. Records nothing until `on` |
 | `hacc ui` | The accounts box |
 | `hacc bar [--icons]` | The tab-bar line |

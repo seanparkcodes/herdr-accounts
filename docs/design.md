@@ -48,6 +48,14 @@ rest is shared: settings, `~/.claude.json`, and conversations under `~/.claude/p
   `hacc add claude` saves that field before the login and puts it back afterwards, under Claude's
   `<file>.lock` directory lock. It keeps the overwritten value as the new account's identity.
 - `claude auth status` inside a directory shows the shared `oauthAccount` email.
+- Claude Code rewrites the shared `oauthAccount` with the account it runs on, also when it runs
+  on an account's own store. So that field does not say whose the CLI's own login is. Recent
+  Claude Code versions record `accountUuid` in each login, and `oauthAccount` carries one too.
+  hacc takes `oauthAccount` as the CLI login's identity only when the two match, and then
+  remembers it (`cli-login-claude.json`, no secrets). When they differ it uses the remembered
+  identity, or shows the login as `○ ?`. A login it cannot read is never named after an account
+  with a store of its own. A login without `accountUuid` (older Claude Code) still trusts
+  `oauthAccount`.
   `storedLoginOrganizationUuid` names the directory's account, and that login makes the requests.
 
 Measured on Claude Code 2.1.336 (macOS).
@@ -101,8 +109,41 @@ The order of precedence, highest first:
 4. The CLI's own login, called `login`.
 
 The shell hook (`hacc init zsh|bash`) runs `hacc env` at startup and after each `hacc` command.
-It exports `CLAUDE_SECURESTORAGE_CONFIG_DIR` / `CODEX_HOME` and `HACC_*_ACTIVE`. A CLI that is
-already running keeps its account. Restart it to switch, for example with `claude --continue`.
+It exports `CLAUDE_SECURESTORAGE_CONFIG_DIR` / `CODEX_HOME`, `HACC_*_ACTIVE` and `HACC_HOOK`. A CLI
+that is already running keeps its account. Restart it to switch, for example with
+`claude --continue`.
+
+The hook also wraps `claude` and `codex` in shell functions that run `hacc _preflight KIND ARGS`
+first. It exits 3, with the reason and the fix on stderr, when the invocation would start an
+agent on a login this shell cannot read while hacc has accounts for that CLI; the function then
+returns without starting it. Any other exit lets the agent start, so a broken hacc never blocks
+one. This is the check that prevents the failure. The checks on running agents below only catch
+agents started some other way.
+
+### When the choice does not arrive
+
+herdr offers a plugin no way to set a new pane's environment, so the hook is the only way a
+default reaches a process hacc did not start itself. A shell can skip it: a dotfile that finds
+hacc through PATH runs before PATH has `~/.local/bin`, and a herdr server started over ssh gives
+its panes a short PATH. The CLI then runs on its own login without a word. On macOS that login
+may also be unreadable: a session started over ssh cannot open the login Keychain.
+
+So hacc checks the result, not the setup. What matters is whether the agent can sign in, not
+which account it is on: an agent on another account still works, and may be there on purpose.
+The preflight above stops such an agent before it starts. For one started past it, on every agent
+event hacc reads the agent's login the way the agent would; when it cannot, it sets
+`$hacc_problem` and a `⚠` on the pane and sends one herdr notification per agent. An agent that
+is working or blocked is left for a later event. `hacc doctor` runs the
+same checks over every pane, plus the causes it can see: this shell's hook, dotfile lines, the
+server's PATH and ssh origin, the Keychain, and Claude logins kept twice.
+
+Claude keeps a login in the Keychain when it can and in `<dir>/.credentials.json` when it
+cannot, so an account signed in from both kinds of session has two copies. Claude reads the
+Keychain copy whenever it can read one, even when the file copy expires later, and the file only
+otherwise (checked with Claude Code 2.1: both copies present, `claude auth status` reported the
+Keychain copy's `loginExpiresAt`). hacc reads in the same order, so what it shows is what the
+agent gets. `doctor` compares the Keychain item's date (readable while locked) with the
+file's, and `--fix` deletes the older copy.
 
 ## Switching a running pane
 
